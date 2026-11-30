@@ -262,49 +262,121 @@ function ManualTab(props) {
   var L1 = useState(false), pfl = L1[0], setPfl = L1[1];
   var L2 = useState(false), pufl = L2[0], setPufl = L2[1];
   var S5 = useState(''), uploadErr = S5[0], setUploadErr = S5[1];
-  var r1 = useRef(null), r2 = useRef(null);
+  var S6 = useState(null), prog = S6[0], setProg = S6[1];        // {total, done, cur} 串行上传进度
+  var S7 = useState([]), failed = S7[0], setFailed = S7[1];      // [{name, msg}] 上传失败清单
+  var S8 = useState(0), elapsed = S8[0], setElapsed = S8[1];     // 处理已等待秒数
+  var S9 = useState(''), procErr = S9[0], setProcErr = S9[1];    // 处理失败提示
+  var r1 = useRef(null), r2 = useRef(null), r3 = useRef([]);     // r3: 失败待重试的 File
   var er = props.er, tr = props.tr, fr = props.fr;
   var setEr = props.setEr, setTr = props.setTr, setFr = props.setFr;
 
-  function doUpload(f, type) {
-    if(type==="platform")setPfl(true);else setPufl(true);
+  // 单文件上传：非 200 或非 success 一律抛错（旧代码会静默吞掉失败文件）
+  function uploadOne(f, type) {
     var fd = new FormData();
     fd.append('file', f);
     fd.append('file_type', type);
     var hd = {}; var t = getToken(); if (t) hd['Authorization'] = 'Bearer '+t;
-    fetch(API+'/reports/upload',{method:'POST',body:fd,headers:hd})
-      .then(function(r){return r.json();})
-      .then(function(j){
-        if(j.status==='success'){
-          if(type==='platform'){setPfFiles(function(arr){return arr.concat([f.name]);});}
+    return fetch(API+'/reports/upload',{method:'POST',body:fd,headers:hd})
+      .then(function(r){
+        return r.text().then(function(txt){
+          var j = null; try { j = JSON.parse(txt); } catch(e) {}
+          if (!r.ok || !j || j.status !== 'success') {
+            var msg = (j && (j.detail || j.message)) || ('HTTP '+r.status);
+            throw new Error(msg);
+          }
+          return j;
+        });
+      });
+  }
+
+  // 串行上传队列：一次只发一个请求，避免 SQLite 并发写锁 + 浏览器 6 连接上限
+  function uploadAll(files, type) {
+    var total = files.length, i = 0;
+    r3.current = [];
+    setProg({total: total, done: 0, cur: total ? files[0].name : ''});
+    function step() {
+      if (i >= total) return Promise.resolve();
+      var f = files[i];
+      var attempt = 0;
+      function tryOnce() {
+        attempt++;
+        return uploadOne(f, type).catch(function(err){
+          if (attempt < 2) {
+            return new Promise(function(res){ setTimeout(res, 700); }).then(tryOnce);
+          }
+          throw err;
+        });
+      }
+      return tryOnce()
+        .then(function(){
+          if (type === 'platform') setPfFiles(function(a){ return a.concat([f.name]); });
           else setPuf(f.name);
-        }
-      })
-      .catch(function(){if(type==='platform')setUploadErr('上传失败，请重试');})
-      .finally(function(){if(type==='platform')setPfl(false);else setPufl(false);});
+        }, function(err){
+          var m = (err && err.message) || '网络错误';
+          setFailed(function(a){ return a.concat([{name: f.name, msg: m}]); });
+          r3.current.push(f);
+        })
+        .then(function(){
+          i++;
+          setProg({total: total, done: i, cur: (files[i] && files[i].name) || ''});
+          return step();
+        });
+    }
+    return step().then(function(){ setProg(null); });
   }
 
   function onFile(e, type) {
-    var files = e.target.files;
-    for (var i = 0; i < files.length; i++) {
-      var f = files[i];
-      if (!f || !f.name.match(/\.(xlsx|xls)$/i)) continue;
-      doUpload(f, type);
+    var files = [];
+    var list = e.target.files;
+    for (var i = 0; i < list.length; i++) {
+      var f = list[i];
+      if (f && /\.(xlsx|xls)$/i.test(f.name)) files.push(f);
     }
     e.target.value = '';
+    if (!files.length) return;
+    setUploadErr(''); setProcErr(''); setFailed([]);
+    if (type === 'platform') setPfl(true); else setPufl(true);
+    uploadAll(files, type).catch(function(){
+      setUploadErr('上传过程出错，请重试');
+    }).then(function(){
+      if (type === 'platform') setPfl(false); else setPufl(false);
+    });
+  }
+
+  function retryFailed() {
+    var list = r3.current.slice();
+    if (!list.length) return;
+    setFailed([]); setUploadErr(''); r3.current = [];
+    setPfl(true);
+    uploadAll(list, 'platform').then(function(){ setPfl(false); });
   }
 
   function onProcess() {
-    if (pfFiles.length < 1) return;
-    setProcessing(true); setResult(null);
+    if (pfFiles.length < 1 || pfl) return;
+    setProcessing(true); setResult(null); setProcErr(''); setElapsed(0);
+    var t0 = Date.now();
+    var timer = setInterval(function(){ setElapsed(Math.round((Date.now()-t0)/1000)); }, 1000);
     var hd = {}; var t = getToken(); if (t) hd['Authorization'] = 'Bearer '+t;
     fetch(API+'/reports/process?exchange_rate='+er+'&tax_rate='+tr+'&fee_rate='+fr,{method:'POST',headers:hd})
-      .then(function(r){return r.json();})
-      .then(function(d){
-        if(d.status==='success'){setResult(d);setPfFiles([]);setPuf(null);}
-        setProcessing(false);
+      .then(function(r){
+        return r.text().then(function(txt){
+          var d = null; try { d = JSON.parse(txt); } catch(e) {}
+          if (!r.ok || !d || d.status !== 'success') {
+            var msg = (d && d.detail) || ('HTTP '+r.status+(r.status===504?'：服务端处理超时，请减少单次文件数或重试':''));
+            throw new Error(msg);
+          }
+          return d;
+        });
       })
-      .catch(function(){setProcessing(false);});
+      .then(function(d){
+        setResult(d); setPfFiles([]); setPuf(null); setFailed([]); r3.current = [];
+      })
+      .catch(function(err){
+        setProcErr('处理失败：'+((err && err.message) || '网络错误'));
+      })
+      .then(function(){
+        clearInterval(timer); setProcessing(false);
+      });
   }
 
   return h('div',null,
@@ -313,7 +385,10 @@ function ManualTab(props) {
       h('div',{className:'upload-grid'},
         h('div',null,
           h('div',{className:'drop-zone',onClick:function(){setUploadErr('');r1.current&&r1.current.click();}},
-            pfl ? h('div',null,h('div',{style:{fontSize:28}},'⏳'),h('div',{style:{fontSize:14,marginTop:4,color:'#1677ff'}},'上传中...'))
+            pfl ? h('div',null,
+                    h('div',{style:{fontSize:28}},'⏳'),
+                    h('div',{style:{fontSize:14,marginTop:4,color:'#1677ff'}},'上传中 '+(prog?prog.done+'/'+prog.total:'')+' ...'),
+                    prog && prog.cur ? h('div',{style:{fontSize:11,color:'#999',marginTop:2,maxWidth:220,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}},'📄 '+prog.cur) : null)
                : pfFiles.length > 0
                  ? h('div',null,h('div',{style:{fontSize:28}},'📄'),h('div',{style:{fontSize:14,marginTop:4}},pfFiles.length+' 个平台报表'))
                  : h('div',null,h('div',{className:'drop-icon'},'📁'),h('div',{style:{fontSize:15,marginBottom:4}},'平台报表'),h('div',{style:{fontSize:12,color:'#999'}},'WB 俄语报表（可多选上传）')),
@@ -323,6 +398,11 @@ function ManualTab(props) {
             h('div',{className:'file-tag'},'✅ 已上传 '+pfFiles.length+' 个'),
             pfFiles.map(function(f){return h('div',{style:{fontSize:12,color:'#666',padding:'2px 4px'}},'📄 '+f);}))
           : null,
+        failed.length > 0 ? h('div',{style:{marginTop:8,padding:'8px 10px',background:'#fff2f0',border:'1px solid #ffccc7',borderRadius:4}},
+          h('div',{style:{color:'#ff4d4f',fontSize:12,fontWeight:'bold'}},'❌ '+failed.length+' 个文件上传失败'),
+          failed.map(function(x,i){return h('div',{style:{color:'#cf1322',fontSize:11,padding:'2px 0'}},'• '+x.name+'：'+x.msg);}),
+          h('button',{className:'btn btn-primary',style:{marginTop:6,padding:'4px 12px',fontSize:12},onClick:retryFailed},'重试失败的 '+failed.length+' 个')
+        ) : null,
         uploadErr ? h('div',{style:{color:'#ff4d4f',fontSize:12,marginTop:4}},uploadErr) : null
         ),
         h('div',null,
@@ -342,9 +422,12 @@ function ManualTab(props) {
         h('div',null,h('div',{className:'param-label'},'汇率 (₽→¥)'),h('input',{className:'param-input',type:'number',step:'0.1',value:er,onChange:function(e){setEr(parseFloat(e.target.value)||0)}})),
         h('div',null,h('div',{className:'param-label'},'税率 (%)'),h('input',{className:'param-input',type:'number',step:'0.1',value:tr,onChange:function(e){setTr(parseFloat(e.target.value)||0)}})),
         h('div',null,h('div',{className:'param-label'},'手续费率 (%)'),h('input',{className:'param-input',type:'number',step:'0.1',value:fr,onChange:function(e){setFr(parseFloat(e.target.value)||0)}})),
-        h('button',{className:'btn btn-primary',disabled:pfFiles.length<1||processing,onClick:onProcess,style:{padding:'8px 24px'}},
-          processing ? '处理中...' : '处理 '+pfFiles.length+' 个')
+        h('button',{className:'btn btn-primary',disabled:pfFiles.length<1||processing||pfl,onClick:onProcess,style:{padding:'8px 24px'}},
+          processing ? ('处理中 '+elapsed+'s …') : '处理 '+pfFiles.length+' 个')
       ),
+      processing ? h('div',{style:{marginTop:10,fontSize:12,color:'#1677ff'}},
+        '⏳ 正在合并计算 '+pfFiles.length+' 个报表，已等待 '+elapsed+' 秒'+(elapsed>=30?'（文件多时需要 1~5 分钟，请不要关闭或刷新页面）':'')) : null,
+      procErr ? h('div',{style:{marginTop:10,padding:'8px 10px',background:'#fff2f0',border:'1px solid #ffccc7',borderRadius:4,color:'#cf1322',fontSize:12,whiteSpace:'pre-wrap'}},procErr) : null,
       result ? h('div',{className:'result-box'},
         h('span',{className:'msg'},'✅ 处理完成！商品:'+(result.stats?.products||'')+' 销售:'+(result.stats?.sales_rows||'')),
         h('a',{className:'btn btn-success',href:result.download_url,target:'_blank'},'📥 下载')

@@ -8,7 +8,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from passlib.hash import bcrypt
 from jose import jwt, JWTError
 from pydantic import BaseModel
-import io, os, uuid, glob, tempfile, httpx, unicodedata
+import io, os, uuid, glob, tempfile, httpx, unicodedata, asyncio
 from urllib.parse import quote
 
 from ..database import get_db
@@ -747,97 +747,78 @@ async def fetch_and_process(
     return result
 
 
-@router.post("/reports/upload")
-async def upload_report(
-    file: UploadFile = File(...),
-    file_type: str = Form("platform"),  # "platform" or "purchase"
-    db: AsyncSession = Depends(get_db),
-):
-    """Upload a WB report Excel file (platform) or purchase file (cost+head freight)."""
-    if not file.filename.endswith((".xlsx", ".xls")):
-        raise HTTPException(status_code=400, detail="仅支持 .xlsx / .xls 文件")
-    
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
-    file_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4()}_{file.filename}")
-    
-    content = await file.read()
-    with open(file_path, "wb") as f:
-        f.write(content)
-    
+def _safe_remove(path: str):
     try:
-        # For purchase files, just save path, minimal parsing
-        if file_type == "purchase":
-            # Parse purchase file to extract product cost data
-            purchase_data = []
-            wb = load_workbook(file_path, data_only=True)
-            ws = wb.active
-            headers = []
-            for row in ws.iter_rows(values_only=True):
-                if not row or not any(row):
-                    continue
-                if not headers:
-                    headers = [str(c or "").strip() for c in row]
-                    continue
-                purchase_data.append({headers[i]: str(row[i] or "") if i < len(row) else "" for i in range(len(headers))})
-            
-            report = UploadedReport(
-                filename=file.filename,
-                file_type="purchase",
-                period_start=datetime.utcnow(),
-                period_end=datetime.utcnow(),
-                total_sales=0,
-                total_for_pay=0,
-                records_count=len(purchase_data),
-                source="upload",
-                file_path=file_path,
-            )
-            db.add(report)
-            await db.commit()
-            await db.refresh(report)
-            
-            return {
-                "status": "success",
-                "id": report.id,
-                "filename": file.filename,
-                "file_type": "purchase",
-                "rows": len(purchase_data),
-            }
-        
-        # Platform file parsing
-        wb = load_workbook(file_path, data_only=True)
+        if path and os.path.exists(path):
+            os.remove(path)
+    except Exception:
+        pass
+
+
+# Excel 解析/构建是 CPU + 内存消耗大户（单个 1MB 报表 load_workbook 约 150MB RSS）。
+# 用固定小线程池串起来跑：既不阻塞事件循环，也不会因 12 个文件同时解析把 3.5G 内存打爆。
+from concurrent.futures import ThreadPoolExecutor as _TPE
+_PARSE_POOL = _TPE(max_workers=2, thread_name_prefix="xl-parse")
+_PROCESS_POOL = _TPE(max_workers=1, thread_name_prefix="xl-process")
+
+
+async def _in_parse_pool(fn, *args):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_PARSE_POOL, fn, *args)
+
+
+async def _in_process_pool(fn, *args):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_PROCESS_POOL, fn, *args)
+
+
+def _parse_purchase_file(file_path: str) -> list:
+    """同步解析采购文件（在线程池里跑）。"""
+    purchase_data = []
+    wb = load_workbook(file_path, data_only=True)
+    ws = wb.active
+    headers = []
+    for row in ws.iter_rows(values_only=True):
+        if not row or not any(row):
+            continue
+        if not headers:
+            headers = [str(c or "").strip() for c in row]
+            continue
+        purchase_data.append({headers[i]: str(row[i] or "") if i < len(row) else "" for i in range(len(headers))})
+    return purchase_data
+
+
+def _scan_platform_file(file_path: str) -> dict:
+    """同步统计平台报表汇总（在线程池里跑）。
+
+    ⚠️ 不能用 read_only=True：WB 导出的 xlsx 里 <dimension ref="A1:A1"/> 是错的，
+    read_only 模式只读得到 1 行（实测 43 行的报表读成 1 行）。
+    """
+    total_sales = total_for_pay = total_commission = 0.0
+    total_logistics = total_storage = 0.0
+    row_count = 0
+    col_map = {}
+    KNOWN_COLUMNS = {
+        "вайлдберриз реализовал товар (пр)": "sales",
+        "к перечислению продавцу за реализованный товар": "for_pay",
+        "вознаграждение с продаж до вычета услуг поверенного, без ндс": "commission",
+        "услуги по доставке товара покупателю": "logistics",
+        "хранение": "storage",
+        "возмещение за выдачу и возврат товаров на пвз": "returns_fee",
+        "дата продажи": "sale_date",
+        "дата заказа покупателем": "order_date",
+        "тип документа": "doc_type",
+        "кол-во": "quantity",
+        "цена розничная": "retail_price",
+    }
+    header_found = False
+    wb = load_workbook(file_path, data_only=True)
+    try:
         ws = wb.active
-        
-        total_sales = 0.0
-        total_for_pay = 0.0
-        total_commission = 0.0
-        total_logistics = 0.0
-        total_storage = 0.0
-        row_count = 0
-        period_start = None
-        period_end = None
-        
-        col_map = {}
-        KNOWN_COLUMNS = {
-            "вайлдберриз реализовал товар (пр)": "sales",
-            "к перечислению продавцу за реализованный товар": "for_pay",
-            "вознаграждение с продаж до вычета услуг поверенного, без ндс": "commission",
-            "услуги по доставке товара покупателю": "logistics",
-            "хранение": "storage",
-            "возмещение за выдачу и возврат товаров на пвз": "returns_fee",
-            "дата продажи": "sale_date",
-            "дата заказа покупателем": "order_date",
-            "тип документа": "doc_type",
-            "кол-во": "quantity",
-            "цена розничная": "retail_price",
-        }
-        header_found = False
-        
         for row in ws.iter_rows(values_only=True):
             if not row or not any(row):
                 continue
-            
             row_count += 1
-            
             if not header_found:
                 for i, cell in enumerate(row):
                     if cell and isinstance(cell, str):
@@ -847,10 +828,8 @@ async def upload_report(
                             header_found = True
                 if header_found:
                     continue
-            
             if not header_found:
                 continue
-            
             try:
                 if "sales" in col_map:
                     v = row[col_map["sales"]]
@@ -874,12 +853,110 @@ async def upload_report(
                         total_storage += float(v)
             except (ValueError, TypeError, IndexError):
                 pass
-        
+    finally:
+        try:
+            wb.close()
+        except Exception:
+            pass
+    return {
+        "total_sales": total_sales, "total_for_pay": total_for_pay,
+        "total_commission": total_commission, "total_logistics": total_logistics,
+        "total_storage": total_storage, "row_count": row_count,
+    }
+
+
+async def _drop_same_name(db: AsyncSession, file_type: str, filename: str, keep_path: str = None):
+    """同名文件已存在 → 删除旧记录+旧文件，避免重传同一批时报表被合并两遍。
+
+    WB 导出的报表名带唯一「报告编号」(№xxxxx)，同名即同一份报表。
+    """
+    try:
+        res = await db.execute(
+            select(UploadedReport)
+            .where(UploadedReport.file_type == file_type)
+            .where(UploadedReport.filename == filename)
+        )
+        for old in res.scalars().all():
+            if old.file_path and old.file_path != keep_path:
+                _safe_remove(old.file_path)
+            await db.delete(old)
+        await db.commit()
+    except Exception:
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+
+
+@router.post("/reports/upload")
+async def upload_report(
+    file: UploadFile = File(...),
+    file_type: str = Form("platform"),  # "platform" or "purchase"
+    db: AsyncSession = Depends(get_db),
+):
+    """Upload a WB report Excel file (platform) or purchase file (cost+head freight).
+
+    并发安全要点（2026-11 修复）：Excel 解析放线程池、同名文件覆盖、失败清理残留文件。
+    """
+    name = (file.filename or "").strip()
+    if not name.lower().endswith((".xlsx", ".xls")):
+        raise HTTPException(status_code=400, detail="仅支持 .xlsx / .xls 文件")
+
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    file_path = os.path.join(UPLOAD_DIR, f"{uuid.uuid4()}_{name}")
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="上传内容为空，请重试")
+    with open(file_path, "wb") as f:
+        f.write(content)
+
+    try:
+        # For purchase files, just save path, minimal parsing
+        if file_type == "purchase":
+            # Parse purchase file to extract product cost data
+            purchase_data = await _in_parse_pool(_parse_purchase_file, file_path)
+            await _drop_same_name(db, "purchase", name, file_path)
+
+            report = UploadedReport(
+                filename=name,
+                file_type="purchase",
+                period_start=datetime.utcnow(),
+                period_end=datetime.utcnow(),
+                total_sales=0,
+                total_for_pay=0,
+                records_count=len(purchase_data),
+                source="upload",
+                file_path=file_path,
+            )
+            db.add(report)
+            await db.commit()
+            await db.refresh(report)
+
+            return {
+                "status": "success",
+                "id": report.id,
+                "filename": name,
+                "file_type": "purchase",
+                "rows": len(purchase_data),
+            }
+
+        # Platform file parsing (线程池，避免阻塞事件循环拖垮并发上传)
+        stats = await _in_parse_pool(_scan_platform_file, file_path)
+        total_sales = stats["total_sales"]
+        total_for_pay = stats["total_for_pay"]
+        total_commission = stats["total_commission"]
+        total_logistics = stats["total_logistics"]
+        total_storage = stats["total_storage"]
+        row_count = stats["row_count"]
+
+        await _drop_same_name(db, "platform", name, file_path)
+
         report = UploadedReport(
-            filename=file.filename,
+            filename=name,
             file_type="platform",
-            period_start=period_start or datetime.utcnow(),
-            period_end=period_end or datetime.utcnow(),
+            period_start=datetime.utcnow(),
+            period_end=datetime.utcnow(),
             total_sales=total_sales,
             total_for_pay=total_for_pay,
             total_commission=total_commission,
@@ -892,19 +969,28 @@ async def upload_report(
         db.add(report)
         await db.commit()
         await db.refresh(report)
-        
+
         return {
             "status": "success",
             "id": report.id,
-            "filename": file.filename,
+            "filename": name,
             "file_type": "platform",
             "total_sales": round(total_sales, 2),
             "total_for_pay": round(total_for_pay, 2),
             "rows": row_count,
         }
-    
+
+    except HTTPException:
+        _safe_remove(file_path)
+        raise
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"解析失败: {str(e)}")
+        _safe_remove(file_path)   # 失败别在 uploads 目录留孤儿文件
+        msg = str(e)
+        if "database is locked" in msg.lower():
+            detail = "服务器繁忙（数据库写入排队超时），请重试该文件"
+        else:
+            detail = f"解析失败：{msg}"
+        raise HTTPException(status_code=400, detail=detail)
 
 
 @router.post("/reports/uploaded/{report_id}/delete")
@@ -1263,17 +1349,25 @@ def auto_width(ws):
 # ── Shared processing functions ─────────────────────────
 
 async def _load_purchase_data(db: AsyncSession) -> dict:
-    """Load purchase data from the latest purchase file in DB."""
+    """Load purchase data from the latest purchase file in DB.
+
+    注意：历史采购文件的源文件可能在处理后被清理，所以按时间倒序多看几条，
+    跳过文件已不存在的记录（否则会静默返回空字典 → 货本/头程全 0）。
+    """
     purchase_data = {}
     purchase_result = await db.execute(
         select(UploadedReport)
         .where(UploadedReport.file_type == "purchase")
         .where(UploadedReport.file_path.isnot(None))
         .order_by(desc(UploadedReport.uploaded_at))
-        .limit(1)
+        .limit(10)
     )
-    purchase_report = purchase_result.scalar_one_or_none()
-    if purchase_report and os.path.exists(purchase_report.file_path):
+    purchase_report = None
+    for cand in purchase_result.scalars().all():
+        if cand.file_path and os.path.exists(cand.file_path):
+            purchase_report = cand
+            break
+    if purchase_report:
         try:
             wb_p = load_workbook(purchase_report.file_path, data_only=True)
             ws_p = wb_p.active
@@ -1309,18 +1403,17 @@ async def _load_purchase_data(db: AsyncSession) -> dict:
     return purchase_data
 
 
-async def _process_reports(
+def _process_reports_core(
     file_paths: list,
     purchase_data: dict,
     exchange_rate: float,
     tax_rate: float,
     fee_rate: float,
-    db: AsyncSession,
-    cleanup_ids: list = None,
-    cleanup_paths: list = None,
 ) -> dict:
-    """Process one or more WB report Excel files into multi-sheet output.
-    Multiple files are merged (same product aggregated). Returns dict with status, filename, download_url, stats.
+    """纯同步的 Excel 构建核心（由 _process_reports 用线程池调用）。
+
+    Process one or more WB report Excel files into multi-sheet output.
+    Multiple files are merged (same product aggregated).
     """
     try:
         # Read all files and merge rows
@@ -1577,36 +1670,8 @@ async def _process_reports(
         out_path = os.path.join(UPLOAD_DIR, fname)
         wb_out.save(out_path)
 
-        # Cleanup source files
-        if cleanup_paths:
-            for p in cleanup_paths:
-                try:
-                    if os.path.exists(p):
-                        os.remove(p)
-                except Exception:
-                    pass
-        if cleanup_ids:
-            for rid in cleanup_ids:
-                try:
-                    r = await db.execute(select(UploadedReport).where(UploadedReport.id == rid))
-                    rec = r.scalar_one_or_none()
-                    if rec:
-                        await db.delete(rec)
-                except Exception:
-                    pass
-        # Remove old processed files
-        for old_f in os.listdir(UPLOAD_DIR):
-            if old_f != fname and old_f.endswith(".xlsx"):
-                try:
-                    os.remove(os.path.join(UPLOAD_DIR, old_f))
-                except Exception:
-                    pass
-        await db.commit()
-
         return {
-            "status": "success",
             "filename": fname,
-            "download_url": f"/api/v1/reports/process/download/{fname}",
             "stats": {
                 "total_rows": len(processed_rows),
                 "sales_rows": len(categorized.get("销售", [])),
@@ -1623,9 +1688,62 @@ async def _process_reports(
             }
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
         raise HTTPException(status_code=400, detail=f"处理失败: {str(e)}\n{traceback.format_exc()}")
+
+
+async def _process_reports(
+    file_paths: list,
+    purchase_data: dict,
+    exchange_rate: float,
+    tax_rate: float,
+    fee_rate: float,
+    db: AsyncSession,
+    cleanup_ids: list = None,
+    cleanup_paths: list = None,
+) -> dict:
+    """异步包装：Excel 构建是 CPU 密集的同步代码，放线程池跑，
+    否则会阻塞 uvicorn 事件循环 —— 处理期间整个系统（含上传）全部卡死。"""
+    core = await _in_process_pool(
+        _process_reports_core, file_paths, purchase_data, exchange_rate, tax_rate, fee_rate
+    )
+    fname = core["filename"]
+
+    # Cleanup source files
+    if cleanup_paths:
+        for p in cleanup_paths:
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except Exception:
+                pass
+    if cleanup_ids:
+        for rid in cleanup_ids:
+            try:
+                r = await db.execute(select(UploadedReport).where(UploadedReport.id == rid))
+                rec = r.scalar_one_or_none()
+                if rec:
+                    await db.delete(rec)
+            except Exception:
+                pass
+    # Remove old *processed* files only —— 别删用户的采购文件/待处理报表
+    for old_f in os.listdir(UPLOAD_DIR):
+        if old_f != fname and old_f.startswith("WB_processed_") and old_f.endswith(".xlsx"):
+            try:
+                os.remove(os.path.join(UPLOAD_DIR, old_f))
+            except Exception:
+                pass
+    await db.commit()
+
+    return {
+        "status": "success",
+        "filename": fname,
+        "download_url": f"/api/v1/reports/process/download/{fname}",
+        "stats": core["stats"],
+    }
 
 
 @router.post("/reports/process")

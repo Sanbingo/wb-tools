@@ -1,10 +1,34 @@
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase
-from sqlalchemy import select
+from sqlalchemy import select, event
 from passlib.hash import bcrypt
 from .config import settings
 
-engine = create_async_engine(settings.database_url, echo=settings.debug)
+# SQLite 并发写保护：多个上传请求同时 INSERT 时，默认 5s 就会抛
+# "database is locked"（前端多选上传 10+ 文件时的实际故障）。
+# timeout=30 → 等待锁最多 30 秒；busy_timeout 在每条连接上再兜一层。
+engine = create_async_engine(
+    settings.database_url,
+    echo=settings.debug,
+    connect_args={"timeout": 30},
+)
+
+
+@event.listens_for(engine.sync_engine, "connect")
+def _sqlite_pragmas(dbapi_conn, _record):
+    """每条连接：等锁 30s（而不是默认 5s 直接报 database is locked）+ WAL。"""
+    try:
+        cur = dbapi_conn.cursor()
+        cur.execute("PRAGMA busy_timeout=30000")
+        try:
+            cur.execute("PRAGMA journal_mode=WAL")
+        except Exception:
+            pass
+        cur.close()
+    except Exception:
+        pass
+
+
 async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 class Base(DeclarativeBase):
