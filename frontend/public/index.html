@@ -2304,7 +2304,8 @@ var DL_T = {
     noFilesYet: '未上传送仓文件', filesDl: '⬇ 下载',
     filesDel: '✕ 删除', fileDelOk: '文件已删除',
     filesDelConfirm: function(n){ return '确定删除送仓文件「'+(n||'')+'」吗？删除后需重新上传。'; },
-    needOuterCode: '请填写每个箱子的外箱编码', needFiles: '请至少上传一个送仓文件'
+    needOuterCode: '请填写每个箱子的外箱编码', needFiles: '请至少上传一个送仓文件',
+    itemRemarkPh: '备注（选填）', itemRemarkTitle: '尺码备注', remarkWarn: function(n){ return '⚠️ 本计划有 '+n+' 条尺码备注，请留意'; },
   },
   ru: {
     title: '🚚 План поставки', sub: 'Создавайте план поставки по коробам; после подтверждения остатки коробов списываются',
@@ -2344,7 +2345,8 @@ var DL_T = {
     noFilesYet: 'Файлы поставки не загружены', filesDl: '⬇ Скачать',
     filesDel: '✕ Удалить', fileDelOk: 'Файл удалён',
     filesDelConfirm: function(n){ return 'Удалить файл поставки «'+(n||'')+'»? После удаления нужно загрузить заново.'; },
-    needOuterCode: 'Заполните внешний код для каждого короба', needFiles: 'Загрузите хотя бы один файл поставки'
+    needOuterCode: 'Заполните внешний код для каждого короба', needFiles: 'Загрузите хотя бы один файл поставки',
+    itemRemarkPh: 'Примечание (необяз.)', itemRemarkTitle: 'Примечание к размеру', remarkWarn: function(n){ return '⚠️ В плане '+n+' примечаний к размерам — обратите внимание'; },
   }
 };
 
@@ -2437,7 +2439,7 @@ function DeliveryTab(props) {
         }
         if (key === null) { key = 'orphan_'+it.id; }
         used[key] = true;
-        g.items[key] = { model: it.product_model, qty: it.quantity };
+        g.items[key] = { model: it.product_model, qty: it.quantity, remark: it.remark || '' };
       });
       var sources = order.map(function(code){
         var inv = findInvByCode(code);
@@ -2570,6 +2572,7 @@ function DeliveryTab(props) {
           var e = src.items[key];
           var q = parseInt(e && e.qty, 10) || 0;
           if (q > 0) items.push({ product_model: (e && e.model) || '', quantity: q,
+                                  remark: (e && e.remark) || '',
                                   box_item_id: (parseInt(key, 10) || null), box_code: src.box_code || '' });
         }
       });
@@ -2682,7 +2685,7 @@ function DeliveryTab(props) {
           h('input',{type:'checkbox', checked:checked, style:{cursor:'pointer'},
             onChange:function(e){
               var items = {}; for (var k in src.items) items[k]=src.items[k];
-              if (e.target.checked) items[iid] = { model: m, qty: '' };
+              if (e.target.checked) items[iid] = { model: m, qty: '', remark: '' };
               else delete items[iid];
               updSource(idx, sIdx, {items:items});
             }}),
@@ -2693,7 +2696,14 @@ function DeliveryTab(props) {
             style:{width:'90px',textAlign:'center'},
             onChange:function(e){
               var items={}; for(var k in src.items) items[k]=src.items[k];
-              items[iid] = { model: m, qty: e.target.value }; updSource(idx, sIdx, {items:items});
+              items[iid] = { model: m, qty: e.target.value, remark: (src.items[iid]||{}).remark || '' }; updSource(idx, sIdx, {items:items});
+            }}) : null,
+          checked ? h('input',{type:'text',value:sel.remark || '',
+            placeholder:T.itemRemarkPh, title:T.itemRemarkTitle, className:'param-input',
+            style:{flex:'1 1 140px',minWidth:'110px',textAlign:'left',fontSize:12},
+            onChange:function(e){
+              var items={}; for(var k in src.items) items[k]=src.items[k];
+              items[iid] = { model: m, qty: (src.items[iid]||{}).qty || '', remark: e.target.value }; updSource(idx, sIdx, {items:items});
             }}) : null
         );
       });
@@ -2713,7 +2723,13 @@ function DeliveryTab(props) {
           h('input',{type:'number',min:1,value:sel.qty,className:'param-input',style:{width:'90px',textAlign:'center'},
             onChange:function(e){
               var items={}; for(var k in src.items) items[k]=src.items[k];
-              items[okey] = { model:(sel&&sel.model)||'', qty: e.target.value }; updSource(idx, sIdx, {items:items});
+              items[okey] = { model:(sel&&sel.model)||'', qty: e.target.value, remark:(sel&&sel.remark)||'' }; updSource(idx, sIdx, {items:items});
+            }}),
+          h('input',{type:'text',value:(sel&&sel.remark)||'',placeholder:T.itemRemarkPh,title:T.itemRemarkTitle,
+            className:'param-input',style:{flex:'1 1 140px',minWidth:'110px',textAlign:'left',fontSize:12},
+            onChange:function(e){
+              var items={}; for(var k in src.items) items[k]=src.items[k];
+              items[okey] = { model:(sel&&sel.model)||'', qty:(sel&&sel.qty)||'', remark:e.target.value }; updSource(idx, sIdx, {items:items});
             }})
         ));
       })(ok);
@@ -2892,6 +2908,12 @@ function DeliveryTab(props) {
         h('div',{style:{fontSize:13,color:'#888',marginBottom:6}}, T.detailSub(detail.plan_date||'—', detail.station||'—')),
         detail.remark ? h('div',{style:{fontSize:13,color:'#666',marginBottom:10}}, '📝 '+detail.remark) : null,
         h('div',{style:{marginBottom:10}}, statusTag(detail.status)),
+        (function(){
+          var n = 0;
+          (detail.boxes||[]).forEach(function(bx){ (bx.items||[]).forEach(function(it){ if ((it.remark||'').trim()) n++; }); });
+          return n ? h('div',{style:{display:'flex',alignItems:'center',gap:6,background:'#fff7e6',border:'1px solid #ffd591',
+            borderRadius:8,padding:'8px 12px',marginBottom:12,color:'#d46b08',fontSize:13,fontWeight:600}}, T.remarkWarn(n)) : null;
+        })(),
         (detail.boxes||[]).map(function(bx, bIdx){
           // 一个发货箱可按来源箱唛分组展示（同一发货箱可来自多个箱唛）
           var groupsBy = {}; var gOrder = [];
@@ -2913,8 +2935,14 @@ function DeliveryTab(props) {
                 h('div',{style:{fontSize:12,color:'#0958d9',fontWeight:600,marginBottom:4}}, '📦 '+T.sourceLabel+' '+code),
                 h('div',{style:{display:'flex',flexWrap:'wrap',gap:'6px 10px'}},
                   groupsBy[code].map(function(it){
-                    return h('span',{key:it.id,style:{fontSize:12,fontFamily:'monospace',background:'#f0f4fa',borderRadius:6,padding:'2px 8px',color:'#555'}},
-                      (it.product_model||'') + ' ×' + (it.quantity||0));
+                    var hasR = !!(it.remark||'').trim();
+                    return h('span',{key:it.id,title:hasR?T.itemRemarkTitle+': '+it.remark:'',
+                      style:{fontSize:12,fontFamily:'monospace',background:hasR?'#fffbe6':'#f0f4fa',
+                        border:hasR?'1px solid #ffe58f':'1px solid transparent',borderRadius:6,padding:'2px 8px',color:'#555',
+                        display:'inline-flex',alignItems:'center',gap:6}},
+                      h('span',null, (it.product_model||'')),
+                      h('span',{style:{color:'#cf1322',fontWeight:700}}, '×'+(it.quantity||0)),
+                      hasR ? h('span',{style:{color:'#d46b08',fontFamily:'inherit',fontWeight:600},title:it.remark}, '💬 '+it.remark) : null);
                   })
                 )
               );

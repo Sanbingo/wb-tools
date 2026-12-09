@@ -57,6 +57,9 @@ async def init_db():
             await conn.exec_driver_sql("ALTER TABLE delivery_plan_items ADD COLUMN box_item_id INTEGER")
         if _cols2 and "box_code" not in _cols2:
             await conn.exec_driver_sql("ALTER TABLE delivery_plan_items ADD COLUMN box_code VARCHAR(200)")
+        # 送仓明细：补充「尺码备注」（每个型号/尺码可单独留言）
+        if _cols2 and "remark" not in _cols2:
+            await conn.exec_driver_sql("ALTER TABLE delivery_plan_items ADD COLUMN remark VARCHAR(200)")
         # 送仓箱子：补充「外箱编码」（用户手工填写）
         res3 = await conn.exec_driver_sql("PRAGMA table_info(delivery_plan_boxes)")
         _cols3 = [row[1] for row in res3.fetchall()]

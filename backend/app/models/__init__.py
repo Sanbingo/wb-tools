@@ -335,4 +335,5 @@ class DeliveryPlanItem(Base):
     box_code = Column(String(200))                          # 来源箱唛编码（快照，一个发货箱可来自多个箱唛）
     product_model = Column(String(200))                     # 产品型号
     quantity = Column(Integer, default=0)                   # 送仓数量
+    remark = Column(String(200))                            # 尺码备注（该型号/尺码单独留言）
     created_at = Column(DateTime, default=_now)

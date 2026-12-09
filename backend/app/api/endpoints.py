@@ -3454,6 +3454,7 @@ DELIVERY_DIR = "/home/admin/wbtools/backend/uploads/delivery/"
 class DeliveryItemIn(BaseModel):
     product_model: str
     quantity: int = 0
+    remark: str = ""                        # 尺码备注（每行单独留言）
     box_item_id: Optional[int] = None       # 来源箱子库存明细行 id（精确到某一包）
     box_code: str = ""                      # 来源箱唛编码（快照，一个发货箱可来自多个箱唛）
 
@@ -3496,6 +3497,7 @@ def _delivery_plan_dict(p: DeliveryPlan, boxes: list, items_by_box: dict, files:
             "original_name": b.original_name if hasattr(b, "original_name") else (b.filename or ""),
             "has_file": bool(b.filename),
             "items": [{"id": i.id, "product_model": i.product_model or "", "quantity": i.quantity or 0,
+                       "remark": getattr(i, "remark", "") or "",
                        "box_item_id": getattr(i, "box_item_id", None), "box_code": getattr(i, "box_code", "") or ""} for i in its],
             "total_qty": q,
         })
@@ -3709,6 +3711,7 @@ async def delivery_create_plan(
             if q <= 0:
                 continue
             db.add(DeliveryPlanItem(plan_box_id=pb.id, product_model=(it.product_model or "").strip(), quantity=q,
+                                    remark=(it.remark or "").strip(),
                                     box_item_id=it.box_item_id, box_code=(it.box_code or "").strip()))
     await db.commit()
     return {"status": "success", "id": plan.id}
@@ -3771,6 +3774,7 @@ async def delivery_update_plan(
             if q <= 0:
                 continue
             db.add(DeliveryPlanItem(plan_box_id=pb.id, product_model=(it.product_model or "").strip(), quantity=q,
+                                    remark=(it.remark or "").strip(),
                                     box_item_id=it.box_item_id, box_code=(it.box_code or "").strip()))
     await db.commit()
 
