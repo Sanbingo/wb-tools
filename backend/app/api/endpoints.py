@@ -1570,7 +1570,7 @@ def _process_reports_core(
         total_qty = sum(p["qty"] for p in products.values()) or 1
         storage_per_unit = total_storage / total_qty
 
-        tax_factor = (1 - tax_rate / 100) * (1 - fee_rate / 100)
+        # 2026-12 新扣税/手续费逻辑(见下 after_tax)：税基=支付金额(for_pay)，回款手续费基=税后金额
 
         profit_data = []
         for code in sorted(products, key=lambda c: products[c]["for_pay"], reverse=True):
@@ -1592,7 +1592,7 @@ def _process_reports_core(
             label_total_rub = round(label_cost_rub * qty, 2)
 
             total_sum = round(for_pay + p["sales_adj"] - p["return_amount"] - logistics - p["delivery_adj"] - p["acceptance_fee"] - storage_fee - label_total_rub, 2)
-            after_tax = round(total_sum * tax_factor, 2)
+            after_tax = round((total_sum - for_pay * tax_rate / 100) * (1 - fee_rate / 100), 2)
             to_cny = round(after_tax / exchange_rate, 2)
 
             return_qty = int(p["return_qty"])
@@ -1646,7 +1646,7 @@ def _process_reports_core(
             # 总和(Q17) / 扣税和手续费后(R18) / 汇率转人民币(S19) / 货本总计(V22) / 头程总计(W23) / 总利润(X24) / 单个利润(Y25)
             r = row_num
             ws_profit.cell(row=r, column=17, value=f"=ROUND(D{r}+E{r}-F{r}-J{r}-K{r}-L{r}-N{r}-P{r},2)")
-            ws_profit.cell(row=r, column=18, value=f"=ROUND(Q{r}*(1-{tr_s}/100)*(1-{fr_s}/100),2)")
+            ws_profit.cell(row=r, column=18, value=f"=ROUND((Q{r}-D{r}*{tr_s}/100)*(1-{fr_s}/100),2)")
             ws_profit.cell(row=r, column=19, value=f"=ROUND(R{r}/{er_s},2)")
             ws_profit.cell(row=r, column=22, value=f"=ROUND(T{r}*B{r},2)")
             ws_profit.cell(row=r, column=23, value=f"=ROUND(U{r}*B{r},2)")
